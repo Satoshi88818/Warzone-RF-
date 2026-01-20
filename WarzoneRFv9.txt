@@ -1,0 +1,983 @@
+#!/usr/bin/env micropython
+
+from machine import Pin, SPI, deepsleep, lightsleep, UART
+from time import sleep, ticks_ms, ticks_diff, ticks_us, time, mktime
+import struct
+import random
+import gc
+import esp32
+from collections import deque, defaultdict
+import ubinascii
+import uhashlib
+import ujson as json
+import array
+
+FREQ_BASE = 868e6
+FREQ_CHANNELS = [FREQ_BASE + i*125000 for i in range(32)]
+DISCOVERY_INTERVAL = 86400
+CONFIG_PERIOD = 600
+MAX_TX_POWER = 20
+BUSY_THRESHOLD = -90
+MAX_PAYLOAD_BYTES = 255
+DUTY_PERIOD = 3600
+MAX_DUTY = 0.01
+IDLE_SLEEP_MS = 100
+IDLE_TIMEOUT = 60
+JAM_CHECK_INTERVAL = 1000
+JAM_THRESHOLD = 0.7
+SILENT_PERIOD_AFTER_JAM = 300
+SILENT_AFTER_TX_MIN = 30
+SILENT_AFTER_TX_MAX = 120
+KEY_ROTATION_INTERVAL = 14400
+SNR_LOW_THRESHOLD = 5
+FAILED_DECODE_THRESHOLD = 5
+GPS_ANOMALY_THRESHOLD = 5
+MAX_POS_DELTA = 100
+MIN_SATS_HEALTHY = 6
+EMCON_LEVEL = 1
+
+POLY_SFS = [7,8,9,10,11,12]
+POLY_BWS = [7800,10400,15600,20800,31250,41700,62500,125000,250000,500000]
+POLY_CRS = [1,2,3,4]
+POLY_PREAMBLE_LENS = list(range(6,21))
+
+MSG_BEACON      = 1
+MSG_DATA        = 2
+MSG_ACK         = 3
+MSG_FRAG        = 5
+MSG_KEY_UPDATE  = 6
+MSG_GPS_SHARE   = 7
+MSG_GPS_ALERT   = 8
+
+PRE_SHARED_KEYS = {}
+GROUP_HMAC_KEY = b'group_hmac_0123456789abcdef0123'
+
+def hmac_sha256(key, data):
+    if len(key) > 64:
+        key = uhashlib.sha256(key).digest()
+    key += b'\x00' * (64 - len(key))
+    opad = bytes(x ^ 0x5c for x in key)
+    ipad = bytes(x ^ 0x36 for x in key)
+    return uhashlib.sha256(opad + uhashlib.sha256(ipad + data).digest()).digest()
+
+class LoRa:
+    REG_FIFO = 0x00
+    REG_OP_MODE = 0x01
+    REG_FRF_MSB = 0x06
+    REG_PA_CONFIG = 0x09
+    REG_OCP = 0x0b
+    REG_LNA = 0x0c
+    REG_FIFO_ADDR_PTR = 0x0d
+    REG_FIFO_TX_BASE_ADDR = 0x0e
+    REG_FIFO_RX_BASE_ADDR = 0x0f
+    REG_FIFO_RX_CURRENT_ADDR = 0x10
+    REG_IRQ_FLAGS = 0x12
+    REG_RX_NB_BYTES = 0x13
+    REG_PKT_SNR_VALUE = 0x19
+    REG_PKT_RSSI_VALUE = 0x1a
+    REG_RSSI_VALUE = 0x1b
+    REG_MODEM_CONFIG_1 = 0x1d
+    REG_MODEM_CONFIG_2 = 0x1e
+    REG_PREAMBLE_MSB = 0x20
+    REG_PREAMBLE_LSB = 0x21
+    REG_PAYLOAD_LENGTH = 0x22
+    REG_MODEM_CONFIG_3 = 0x26
+
+    IRQ_TX_DONE_MASK = 0x08
+    IRQ_PAYLOAD_CRC_ERROR_MASK = 0x20
+    IRQ_RX_DONE_MASK = 0x40
+
+    MODE_SLEEP = 0x00
+    MODE_STDBY = 0x01
+    MODE_TX = 0x03
+    MODE_RX_CONTINUOUS = 0x05
+    MODE_LORA = 0x80
+
+    def __init__(self, spi, cs_pin, reset_pin, dio0_pin, freq=FREQ_CHANNELS[0], sf=7, bw=125000, cr=1):
+        self.spi = spi
+        self.cs = Pin(cs_pin, Pin.OUT)
+        self.reset = Pin(reset_pin, Pin.OUT)
+        self.dio0 = Pin(dio0_pin, Pin.IN)
+        self.freq = freq
+        self.sf = sf
+        self.bw = bw
+        self.cr = cr
+        self.reset.value(0)
+        sleep(0.01)
+        self.reset.value(1)
+        sleep(0.01)
+        self._init_lora()
+
+    def _write_reg(self, reg, data):
+        self.cs.value(0)
+        self.spi.write(bytearray([reg | 0x80, data]))
+        self.cs.value(1)
+
+    def _read_reg(self, reg):
+        self.cs.value(0)
+        self.spi.write(bytearray([reg]))
+        val = self.spi.read(1)[0]
+        self.cs.value(1)
+        return val
+
+    def _init_lora(self):
+        self._write_reg(self.REG_OP_MODE, self.MODE_SLEEP | self.MODE_LORA)
+        self.set_freq(self.freq)
+        self.set_modem_config()
+        self.set_tx_power(MAX_TX_POWER)
+        self._write_reg(self.REG_FIFO_TX_BASE_ADDR, 0)
+        self._write_reg(self.REG_FIFO_RX_BASE_ADDR, 0)
+        self._write_reg(self.REG_LNA, 0x23)
+        self._write_reg(self.REG_PAYLOAD_LENGTH, MAX_PAYLOAD_BYTES)
+        self._write_reg(self.REG_OP_MODE, self.MODE_STDBY | self.MODE_LORA)
+
+    def set_freq(self, freq):
+        self.freq = freq
+        frf = int(freq / 16384)
+        self._write_reg(self.REG_FRF_MSB, (frf >> 16) & 0xff)
+        self._write_reg(self.REG_FRF_MSB + 1, (frf >> 8) & 0xff)
+        self._write_reg(self.REG_FRF_MSB + 2, frf & 0xff
+
+    def set_modem_config(self):
+        bw_codes = {7800: 0x0, 10400: 0x1, 15600: 0x2, 20800: 0x3, 31250: 0x4, 41700: 0x5,
+                    62500: 0x6, 125000: 0x7, 250000: 0x8, 500000: 0x9}
+        bw_code = bw_codes.get(self.bw, 0x7)
+        cr_code = self.cr << 1
+        config1 = (bw_code << 4) | cr_code | 0x01
+        self._write_reg(self.REG_MODEM_CONFIG_1, config1)
+
+        crc_on = 0x04
+        config2 = (self.sf << 4) | crc_on
+        self._write_reg(self.REG_MODEM_CONFIG_2, config2)
+
+        low_dr_opt = 0x08 if self.sf >= 11 else 0x00
+        agc_on = 0x04
+        self._write_reg(self.REG_MODEM_CONFIG_3, low_dr_opt | agc_on)
+
+    def set_tx_power(self, power):
+        if power > 17:
+            self._write_reg(self.REG_PA_CONFIG, 0x8f | (power - 5))
+        else:
+            self._write_reg(self.REG_PA_CONFIG, 0x80 | power)
+
+    def send(self, data):
+        self._write_reg(self.REG_OP_MODE, self.MODE_STDBY | self.MODE_LORA)
+        self._write_reg(self.REG_FIFO_ADDR_PTR, 0)
+        self._write_reg(self.REG_FIFO, data)
+        self._write_reg(self.REG_OP_MODE, self.MODE_TX | self.MODE_LORA)
+        start = ticks_ms()
+        while ticks_diff(ticks_ms(), start) < 10000:
+            if self._read_reg(self.REG_IRQ_FLAGS) & self.IRQ_TX_DONE_MASK:
+                self._write_reg(self.REG_IRQ_FLAGS, self.IRQ_TX_DONE_MASK)
+                self._write_reg(self.REG_OP_MODE, self.MODE_STDBY | self.MODE_LORA)
+                return True
+            sleep(0.001)
+        self._init_lora()
+        return False
+
+    def receive_continuous(self):
+        self._write_reg(self.REG_OP_MODE, self.MODE_RX_CONTINUOUS | self.MODE_LORA)
+        self._write_reg(self.REG_IRQ_FLAGS, 0xff)
+
+    def available(self):
+        flags = self._read_reg(self.REG_IRQ_FLAGS)
+        if flags & self.IRQ_RX_DONE_MASK:
+            if flags & self.IRQ_PAYLOAD_CRC_ERROR_MASK:
+                self._write_reg(self.REG_IRQ_FLAGS, flags)
+                return 0
+            return MAX_PAYLOAD_BYTES
+        return 0
+
+    def read_payload(self):
+        len_ = self.available()
+        if not len_:
+            return None
+        current_addr = self._read_reg(self.REG_FIFO_RX_CURRENT_ADDR)
+        self._write_reg(self.REG_FIFO_ADDR_PTR, current_addr)
+        payload = bytearray(len_)
+        for i in range(len_):
+            payload[i] = self._read_reg(self.REG_FIFO)
+        self._write_reg(self.REG_IRQ_FLAGS, self.IRQ_RX_DONE_MASK)
+        return bytes(payload)
+
+    def packet_rssi(self):
+        return self._read_reg(self.REG_PKT_RSSI_VALUE) - (157 if self.freq < 868e6 else 164)
+
+    def packet_snr(self):
+        return self._read_reg(self.REG_PKT_SNR_VALUE) * 0.25
+
+    def channel_busy(self):
+        rssi = self.packet_rssi()
+        return rssi > BUSY_THRESHOLD
+
+    def set_preamble_length(self, length):
+        self._write_reg(self.REG_PREAMBLE_MSB, length >> 8)
+        self._write_reg(self.REG_PREAMBLE_LSB, length & 0xff)
+
+    def set_sync_word(self, word):
+        self._write_reg(0x39, word)
+
+    def set_iq_invert(self, inv):
+        reg33 = self._read_reg(0x33)
+        reg33 = reg33 | 0x40 if inv else reg33 & ~0x40
+        self._write_reg(0x33, reg33)
+        reg31 = self._read_reg(0x31)
+        reg31 = reg31 | 0x80 if inv else reg31 & ~0x80
+        self._write_reg(0x31, reg31)
+
+class ReedSolomon:
+    def __init__(self, k, n):
+        self.k = k
+        self.n = n
+        self.gf_exp = [1] * (n * 2)
+        self.gf_log = [0] * n
+        x = 1
+        for i in range(1, n):
+            x <<= 1
+            if x & n:
+                x ^= 0x11d
+            self.gf_exp[i] = x
+            self.gf_log[x] = i
+        for i in range(n, self.n * 2):
+            self.gf_exp[i] = self.gf_exp[i - n + 1]
+
+    def gf_mul(self, a, b):
+        if a == 0 or b == 0:
+            return 0
+        return self.gf_exp[(self.gf_log[a] + self.gf_log[b]) % (self.n - 1)]
+
+    def gf_div(self, a, b):
+        if b == 0:
+            raise ValueError
+        if a == 0:
+            return 0
+        return self.gf_exp[(self.gf_log[a] - self.gf_log[b] + (self.n - 1)) % (self.n - 1)]
+
+    def gf_poly_mul(self, p, q):
+        r = [0] * (len(p) + len(q) - 1)
+        for j in range(len(q)):
+            for i in range(len(p)):
+                r[i + j] ^= self.gf_mul(p[i], q[j])
+        return r
+
+    def gf_poly_div(self, dividend, divisor):
+        msg = dividend[:]
+        for i in range(len(dividend) - len(divisor) + 1):
+            coef = msg[i]
+            if coef != 0:
+                for j in range(1, len(divisor)):
+                    msg[i + j] ^= self.gf_mul(divisor[j], coef)
+        separator = -len(divisor) + 1
+        return msg[:separator], msg[separator:]
+
+    def rs_gen_poly(self):
+        g = [1]
+        for i in range(self.n - self.k):
+            g = self.gf_poly_mul(g, [1, self.gf_exp[i]])
+        return g
+
+    def encode(self, data):
+        msg = list(data) + [0] * (self.n - self.k)
+        g = self.rs_gen_poly()
+        _, remain = self.gf_poly_div(msg, g)
+        return data + remain[-(self.n - self.k):]
+
+    def decode(self, r):
+        g = self.rs_gen_poly()
+        _, synd = self.gf_poly_div(list(r), g)
+        if all(s == 0 for s in synd):
+            return r[:self.k]
+        return None
+
+class FEC:
+    def __init__(self):
+        self.rs = ReedSolomon(223, 255)
+
+    def encode(self, frame):
+        l = len(frame)
+        inner = struct.pack('!H', l) + frame + b'\x00' * (self.rs.k - l - 2)
+        return bytes(array.array('B', self.rs.encode(array.array('B', inner))))
+
+    def decode(self, encoded):
+        dec_arr = self.rs.decode(array.array('B', encoded))
+        if dec_arr is None:
+            return None
+        dec = bytes(array.array('B', dec_arr))
+        l = struct.unpack('!H', dec[:2])[0]
+        return dec[2:2 + l]
+
+def calculate_lora_airtime(pl, sf, bw=125000, cr=1, preamble_len=8, crc=True):
+    de = 1 if sf >= 11 else 0
+    crc_val = 1 if crc else 0
+    symbol_duration = (2 ** sf) / bw
+    payload_symb_nb = 8 + max(((8 * pl - 4 * sf + 28 + 16 * crc_val) + (4 * (sf - 2 * de) - 1)) // (4 * (sf - 2 * de)) * (cr + 4), 0)
+    preamble_duration = (preamble_len + 4.25) * symbol_duration
+    payload_duration = payload_symb_nb * symbol_duration
+    return preamble_duration + payload_duration
+
+def chacha20_block(key, counter, nonce):
+    constants = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]
+    state = constants + list(struct.unpack('<8I', key)) + [counter] + list(struct.unpack('<3I', nonce))
+    working = state[:]
+    for _ in range(10):
+        for a, b, c, d in [(0,4,8,12),(1,5,9,13),(2,6,10,14),(3,7,11,15),
+                           (0,5,10,15),(1,6,11,12),(2,7,8,13),(3,4,9,14)]:
+            working[a] = (working[a] + working[b]) & 0xffffffff; working[d] ^= working[a]; working[d] = ((working[d] << 16) | (working[d] >> 16)) & 0xffffffff
+            working[c] = (working[c] + working[d]) & 0xffffffff; working[b] ^= working[c]; working[b] = ((working[b] << 12) | (working[b] >> 20)) & 0xffffffff
+            working[a] = (working[a] + working[b]) & 0xffffffff; working[d] ^= working[a]; working[d] = ((working[d] <<  8) | (working[d] >> 24)) & 0xffffffff
+            working[c] = (working[c] + working[d]) & 0xffffffff; working[b] ^= working[c]; working[b] = ((working[b] <<  7) | (working[b] >> 25)) & 0xffffffff
+    return bytes(struct.pack('<16I', *[s + w for s,w in zip(state, working)]))
+
+class ChaCha20Poly1305:
+    def __init__(self, key):
+        self.key = key
+
+    def _poly1305(self, key, data):
+        r = int.from_bytes(key[:16], 'little') & 0x0ffffffc0ffffffc0ffffffc0fffffff
+        s = int.from_bytes(key[16:], 'little')
+        acc = 0
+        for i in range(0, len(data), 16):
+            block = data[i:i+16]
+            if len(block) < 16:
+                block += b'\x01' + b'\x00'*(15-len(block))
+            else:
+                block += b'\x01'
+            n = int.from_bytes(block, 'little')
+            acc += n
+            acc = (r * acc) % (2**130 - 5)
+        acc += s
+        return acc.to_bytes(16, 'little')
+
+    def seal(self, nonce, plaintext, associated_data=b''):
+        if len(nonce) != 12:
+            raise ValueError("nonce must be 12 bytes")
+        poly_key = chacha20_block(self.key, 0, nonce)[:32]
+        ciphertext = bytearray()
+        pos = 1
+        pt_len = len(plaintext)
+        i = 0
+        while i < pt_len:
+            block = chacha20_block(self.key, pos, nonce)
+            pos += 1
+            take = min(64, pt_len - i)
+            for j in range(take):
+                ciphertext.append(plaintext[i+j] ^ block[j])
+            i += take
+        pad_a = b'\x00' * ((16 - len(associated_data) % 16) % 16)
+        pad_c = b'\x00' * ((16 - len(ciphertext) % 16) % 16)
+        mac_input = associated_data + pad_a + bytes(ciphertext) + pad_c + \
+                    len(associated_data).to_bytes(8, 'little') + len(ciphertext).to_bytes(8, 'little')
+        tag = self._poly1305(poly_key, mac_input)
+        return bytes(ciphertext) + tag
+
+    def open(self, nonce, ciphertext_with_tag, associated_data=b''):
+        if len(nonce) != 12:
+            raise ValueError("nonce must be 12 bytes")
+        if len(ciphertext_with_tag) < 16:
+            raise ValueError("message too short")
+        tag = ciphertext_with_tag[-16:]
+        ciphertext = ciphertext_with_tag[:-16]
+        poly_key = chacha20_block(self.key, 0, nonce)[:32]
+        pad_a = b'\x00' * ((16 - len(associated_data) % 16) % 16)
+        pad_c = b'\x00' * ((16 - len(ciphertext) % 16) % 16)
+        mac_input = associated_data + pad_a + ciphertext + pad_c + \
+                    len(associated_data).to_bytes(8, 'little') + len(ciphertext).to_bytes(8, 'little')
+        expected_tag = self._poly1305(poly_key, mac_input)
+        if expected_tag != tag:
+            raise ValueError("authentication failed")
+        plaintext = bytearray()
+        pos = 1
+        i = 0
+        clen = len(ciphertext)
+        while i < clen:
+            block = chacha20_block(self.key, pos, nonce)
+            pos += 1
+            take = min(64, clen - i)
+            for j in range(take):
+                plaintext.append(ciphertext[i+j] ^ block[j])
+            i += take
+        return bytes(plaintext)
+
+def get_random_bytes(n):
+    hash_obj = uhashlib.sha256()
+    for _ in range(max(16, n * 2)):
+        hash_obj.update(esp32.hall_sensor().to_bytes(4, 'little'))
+        hash_obj.update(esp32.raw_temperature().to_bytes(4, 'little'))
+        hash_obj.update(ticks_us().to_bytes(8, 'little'))
+    digest = hash_obj.digest()
+    result = bytearray()
+    while len(result) < n:
+        result += digest
+        digest = uhashlib.sha256(digest).digest()
+    return bytes(result[:n])
+
+def hkdf_extract(salt, ikm):
+    return hmac_sha256(salt, ikm)
+
+def hkdf_expand(prk, info, length):
+    t = b''
+    okm = b''
+    counter = 1
+    while len(okm) < length:
+        t = hmac_sha256(prk, t + info + bytes([counter]))
+        okm += t
+        counter += 1
+    return okm[:length]
+
+class CryptoManager:
+    def __init__(self, own_id):
+        self.own_id = own_id
+        self.group_hmac_key = GROUP_HMAC_KEY
+        self.group_enc_key = hmac_sha256(self.group_hmac_key, b'enc')
+        self.key_epoch = 0
+        self.sender_counters = defaultdict(int)
+        self.last_seen_counters = defaultdict(int)
+        self.own_broadcast_counter = 0
+        self.last_broadcast_counters = defaultdict(int)
+        self.sender_nonces = defaultdict(int)
+
+    def ratchet_key(self, key, epoch):
+        prk = hkdf_extract(b'ratchet_salt', key)
+        return hkdf_expand(prk, b'ratchet' + struct.pack('!I', epoch), 32)
+
+    def update_keys(self, new_epoch):
+        if new_epoch > self.key_epoch:
+            self.group_hmac_key = self.ratchet_key(self.group_hmac_key, new_epoch)
+            self.group_enc_key = self.ratchet_key(self.group_enc_key, new_epoch)
+            self.key_epoch = new_epoch
+
+    def encrypt(self, data, key, peer_id=None):
+        nonce = self.sender_nonces[peer_id].to_bytes(12, 'little')
+        self.sender_nonces[peer_id] += 1
+        aead = ChaCha20Poly1305(key)
+        return nonce + aead.seal(nonce, data)
+
+    def decrypt(self, encrypted_full, key):
+        nonce = encrypted_full[:12]
+        ciphertext = encrypted_full[12:]
+        aead = ChaCha20Poly1305(key)
+        return aead.open(nonce, ciphertext)
+
+    def sign(self, data, is_broadcast):
+        key = self.group_hmac_key
+        return hmac_sha256(key, data)
+
+    def verify(self, data, sig, is_broadcast):
+        return self.sign(data, is_broadcast) == sig
+
+class MessageFramer:
+    def __init__(self, crypto, mesh_node):
+        self.fec = FEC()
+        self.crypto = crypto
+        self.mesh_node = mesh_node
+
+    def frame(self, payload, msg_type, sender, dest=None):
+        is_broadcast = dest is None or dest == 0
+        payload_bytes = json.dumps(payload).encode()
+        header_inner = struct.pack('!BBH', msg_type, sender % 256, dest % 65536 if dest else 0)
+        if is_broadcast:
+            counter = self.crypto.own_broadcast_counter
+            self.crypto.own_broadcast_counter += 1
+        else:
+            counter = self.crypto.sender_counters[dest]
+            self.crypto.sender_counters[dest] += 1
+        inner = struct.pack('!QH', counter, len(payload_bytes)) + payload_bytes
+        core = header_inner + inner
+        peer_id = None if is_broadcast else dest
+        enc_core = self.crypto.encrypt(core, self.crypto.group_enc_key, peer_id)
+        signed = enc_core + self.crypto.sign(enc_core, True)
+        encoded = self.fec.encode(signed)
+        pad_len = random.randint(0, 32)
+        pad = get_random_bytes(pad_len)
+        return encoded + pad
+
+    def deframe(self, full_frame, crypto):
+        for i in range(33):
+            test = full_frame[:-i]
+            frame = self.fec.decode(test)
+            if frame is not None:
+                break
+        else:
+            return None, 0, 0, 0
+        signed = frame
+        enc_core = signed[:-32]
+        sig = signed[-32:]
+        if not crypto.verify(enc_core, sig, True):
+            return None, 0, 0, 0
+        try:
+            core = crypto.decrypt(enc_core, crypto.group_enc_key)
+        except:
+            return None, 0, 0, 0
+        header = core[:4]
+        msg_type, sender, dest = struct.unpack('!BBH', header)
+        inner = core[4:]
+        try:
+            counter, length = struct.unpack('!QH', inner[:10])
+            payload_bytes = inner[10:10 + length]
+        except:
+            return None, 0, 0, 0
+        dict_c = crypto.last_broadcast_counters if dest == 0 else crypto.last_seen_counters
+        if len(payload_bytes) != length:
+            return None, 0, 0, 0
+        if counter <= dict_c[sender]:
+            return None, 0, 0, 0
+        dict_c[sender] = counter
+        try:
+            payload = json.loads(payload_bytes.decode())
+        except:
+            return None, 0, 0, 0
+        return payload, msg_type, sender, dest
+
+class RoutingTable:
+    def __init__(self, own_id):
+        self.own_id = own_id
+        self.table = {}
+
+    def update(self, next_hop, dest, metric, path):
+        if self.own_id in path:
+            return
+        if dest not in self.table or metric < self.table[dest]['metric']:
+            self.table[dest] = {'next_hop': next_hop, 'metric': metric, 'path': path + [next_hop]}
+
+    def next_hop(self, dest):
+        if dest == self.own_id:
+            return None
+        return self.table.get(dest, {}).get('next_hop', dest)
+
+class SimpleGPSParser:
+    def __init__(self):
+        self.lat = None
+        self.lon = None
+        self.sats = 0
+        self.hdop = None
+        self.fix = 0
+        self.timestamp = None
+        self.utc_timestamp = None
+
+    def update(self, sentence):
+        if sentence.startswith('$GPGGA') or sentence.startswith('$GNGGA'):
+            parts = sentence.split(',')
+            if len(parts) >= 10:
+                try:
+                    time_str = parts[1]
+                    if time_str:
+                        self.timestamp = (int(time_str[0:2]), int(time_str[2:4]), int(time_str[4:6]))
+                    lat_str = parts[2]
+                    lat_dir = parts[3]
+                    if lat_str:
+                        lat_deg = float(lat_str[:2])
+                        lat_min = float(lat_str[2:])
+                        self.lat = lat_deg + lat_min / 60
+                        if lat_dir == 'S':
+                            self.lat = -self.lat
+                    lon_str = parts[4]
+                    lon_dir = parts[5]
+                    if lon_str:
+                        lon_deg = float(lon_str[:3])
+                        lon_min = float(lon_str[3:])
+                        self.lon = lon_deg + lon_min / 60
+                        if lon_dir == 'W':
+                            self.lon = -self.lon
+                    self.fix = int(parts[6]) if parts[6] else 0
+                    self.sats = int(parts[7]) if parts[7] else 0
+                    self.hdop = float(parts[8]) if parts[8] else None
+                except ValueError:
+                    pass
+        elif sentence.startswith('$GPRMC') or sentence.startswith('$GNRMC'):
+            parts = sentence.split(',')
+            if len(parts) >= 10:
+                try:
+                    time_str = parts[1]
+                    date_str = parts[9]
+                    if date_str and time_str:
+                        day = int(date_str[0:2])
+                        month = int(date_str[2:4])
+                        year = 2000 + int(date_str[4:6])
+                        hh = int(time_str[0:2])
+                        mm = int(time_str[2:4])
+                        ss = int(time_str[4:6])
+                        self.utc_timestamp = mktime((year, month, day, hh, mm, ss, 0, 0, -1))
+                except ValueError:
+                    pass
+
+class MeshNode:
+    def __init__(self, node_id, spi_id=1, cs_pin=18, reset_pin=14, dio0_pin=26):
+        self.node_id = node_id
+        self.running = True
+        self.crypto = CryptoManager(node_id)
+        self.framer = MessageFramer(self.crypto, self)
+        self.routing = RoutingTable(node_id)
+        self.snr_history = deque(maxlen=50)
+        self.seq_counter = 0
+        self.link_seq_counter = 0
+        self.pending = {}
+        self.frag_buf = defaultdict(dict)
+        self.ack_wait = 5.0
+        self.max_retries = 2
+        self.tx_times = deque()
+        spi = SPI(spi_id, baudrate=10000000, polarity=0, phase=0)
+        self.lora = LoRa(spi, cs_pin, reset_pin, dio0_pin)
+        self.current_config = None
+        self.last_config_update = 0
+        self.last_activity = time()
+        self.busy_history = deque(maxlen=60)
+        self.last_rssi_check = 0
+        self.last_beacon = 0
+        self.last_retrans = 0
+        self.last_key_rotation = 0
+        self.silent_until = 0
+        self.failed_decodes = defaultdict(int)
+        self.blacklist = set()
+        self.discovery_interval = DISCOVERY_INTERVAL * random.uniform(0.8, 1.2)
+        self.apply_poly_config()
+        self.lora.receive_continuous()
+        self.gps = SimpleGPSParser()
+        self.uart = UART(2, baudrate=9600, rx=16, tx=17)
+        self.inhibit_gps = False
+        self.anomaly_count = 0
+        self.last_pos = None
+        self.last_gps_time = 0
+        self.peer_positions = {}
+        self.last_gps_share = 0
+        self.pos_history = deque(maxlen=20)
+        self.sats_history = deque(maxlen=20)
+        self.last_dummy = time()
+        self.beacon_seq_counter = 0
+        self.last_seen_beacon_seq = defaultdict(int)
+
+    def start(self):
+        self.running = True
+        self._main_loop()
+
+    def get_poly_config(self, now=None):
+        if now is None:
+            now = self.gps.utc_timestamp if self.gps.utc_timestamp else time()
+        slot = now // CONFIG_PERIOD
+        h = uhashlib.sha256(self.crypto.group_hmac_key + struct.pack('!Q', slot))
+        d = h.digest()
+        i = 0
+        avg_snr = sum(self.snr_history) / len(self.snr_history) if self.snr_history else 10
+        sf_bias = 0 if avg_snr > SNR_LOW_THRESHOLD else len(POLY_SFS) // 2
+        sf = POLY_SFS[(d[i] + sf_bias) % len(POLY_SFS)]; i += 1
+        bw_bias = 0 if avg_snr > SNR_LOW_THRESHOLD else - (len(POLY_BWS) // 2)
+        bw = POLY_BWS[(d[i] + bw_bias) % len(POLY_BWS)]; i += 1
+        cr = POLY_CRS[d[i] % len(POLY_CRS)]; i += 1
+        iq_inv = d[i] % 2; i += 1
+        pre_len = POLY_PREAMBLE_LENS[d[i] % len(POLY_PREAMBLE_LENS)]; i += 1
+        sync_word = d[i]; i += 1
+        chan_idx = d[i] % len(FREQ_CHANNELS); i += 1
+        entropy = get_random_bytes(1)[0]
+        chan_idx = (chan_idx + entropy) % len(FREQ_CHANNELS)
+        return {
+            'sf': sf, 'bw': bw, 'cr': cr, 'iq_inv': iq_inv,
+            'pre_len': pre_len, 'sync': sync_word,
+            'chan': chan_idx
+        }
+
+    def apply_poly_config(self, config=None):
+        if config is None:
+            config = self.get_poly_config()
+        self.lora.set_freq(FREQ_CHANNELS[config['chan']])
+        self.lora.sf = config['sf']
+        self.lora.bw = config['bw']
+        self.lora.cr = config['cr']
+        self.lora.set_modem_config()
+        self.lora.set_preamble_length(config['pre_len'])
+        self.lora.set_sync_word(config['sync'])
+        self.lora.set_iq_invert(config['iq_inv'])
+        self.current_config = config
+        self.lora.receive_continuous()
+
+    def send_beacon(self):
+        if EMCON_LEVEL > 0:
+            return
+        routes = {d: {'metric': t['metric'], 'path': t['path']} for d, t in self.routing.table.items() if d != self.node_id}
+        beacon_payload = {
+            'type': 'beacon',
+            'node_id': self.node_id,
+            'hop_count': 0,
+            'ttl': 5,
+            'routes': routes,
+            'path': [self.node_id],
+            'key_epoch': self.crypto.key_epoch,
+            'seq': self.beacon_seq_counter
+        }
+        self.beacon_seq_counter += 1
+        self._send(beacon_payload, MSG_BEACON)
+
+    def send_key_update(self):
+        new_epoch = self.crypto.key_epoch + 1
+        confirm_nonce = get_random_bytes(12)
+        confirm_plain = confirm_nonce + struct.pack('!I', new_epoch)
+        new_group_key = self.crypto.ratchet_key(self.crypto.group_enc_key, new_epoch)
+        confirm_enc = self.crypto.encrypt(confirm_plain, new_group_key)
+        update_payload = {
+            'type': 'key_update',
+            'new_epoch': new_epoch,
+            'confirm_data': ubinascii.b2a_base64(confirm_enc).decode().rstrip('=\n')
+        }
+        self._send(update_payload, MSG_KEY_UPDATE)
+        self.crypto.update_keys(new_epoch)
+
+    def read_gps(self):
+        buffer = b''
+        while self.uart.any():
+            buffer += self.uart.read(1)
+        sentences = buffer.decode('ascii', errors='ignore').split('\r\n')
+        for sentence in sentences:
+            if sentence.startswith('$'):
+                self.gps.update(sentence)
+        
+        if self.gps.fix > 0:
+            sats = self.gps.sats
+            lat, lon = self.gps.lat, self.gps.lon
+            gps_time = self.gps.timestamp
+            hdop = self.gps.hdop
+            valid = True
+            
+            self.anomaly_count = 0
+            if sats < MIN_SATS_HEALTHY or (hdop is not None and hdop > 5):
+                self.anomaly_count += 1
+            self.sats_history.append(sats)
+            if len(self.sats_history) > 1:
+                mean_sats = sum(self.sats_history) / len(self.sats_history)
+                if abs(sats - mean_sats) > 5:
+                    self.anomaly_count += 1
+            if lat is not None and lon is not None:
+                curr_pos = (lat, lon)
+                curr_time = time()
+                if self.last_pos:
+                    delta = ((lat - self.last_pos[0])**2 + (lon - self.last_pos[1])**2)**0.5 * 111000
+                    time_delta = curr_time - self.last_gps_time
+                    if time_delta > 0 and delta / time_delta > MAX_POS_DELTA:
+                        self.anomaly_count += 1
+                self.pos_history.append((lat, lon, curr_time))
+                if len(self.pos_history) > 3:
+                    speeds = []
+                    for j in range(1, len(self.pos_history)):
+                        dlat = self.pos_history[j][0] - self.pos_history[j-1][0]
+                        dlon = self.pos_history[j][1] - self.pos_history[j-1][1]
+                        dt = self.pos_history[j][2] - self.pos_history[j-1][2]
+                        if dt > 0:
+                            dist = ((dlat**2 + dlon**2)**0.5 * 111000)
+                            speeds.append(dist / dt)
+                    if speeds:
+                        avg_s = sum(speeds) / len(speeds)
+                        var = sum((s - avg_s)**2 for s in speeds) / len(speeds)
+                        if var > 100**2:
+                            self.anomaly_count += 1
+                if self.peer_positions:
+                    avg_lat = sum(p[0] for p in self.peer_positions.values()) / len(self.peer_positions)
+                    avg_lon = sum(p[1] for p in self.peer_positions.values()) / len(self.peer_positions)
+                    delta_peer = ((lat - avg_lat)**2 + (lon - avg_lon)**2)**0.5 * 111
+                    if delta_peer > 5:
+                        self.anomaly_count += 1
+                self.last_pos = curr_pos
+                self.last_gps_time = curr_time
+            
+            if self.anomaly_count >= GPS_ANOMALY_THRESHOLD:
+                self.inhibit_gps = True
+                self._send_spoofing_alert()
+            else:
+                self.inhibit_gps = False
+                
+            return valid, sats, (lat, lon), gps_time
+        return False, 0, None, None
+
+    def get_position(self):
+        if not self.inhibit_gps:
+            _, _, pos, _ = self.read_gps()
+            if pos:
+                return pos
+        if self.peer_positions:
+            avg_lat = sum(p[0] for p in self.peer_positions.values()) / len(self.peer_positions)
+            avg_lon = sum(p[1] for p in self.peer_positions.values()) / len(self.peer_positions)
+            return (avg_lat, avg_lon)
+        return None
+
+    def _send_spoofing_alert(self):
+        payload = {'type': 'gps_alert', 'details': 'Spoofing detected'}
+        self._send(payload, MSG_GPS_ALERT)
+
+    def handle_beacon(self, payload, sender):
+        if payload['type'] != 'beacon':
+            return
+        origin = payload['node_id']
+        if payload['seq'] <= self.last_seen_beacon_seq[origin]:
+            return
+        self.last_seen_beacon_seq[origin] = payload['seq']
+        hop_count = payload['hop_count'] + 1
+        self.routing.update(sender, origin, hop_count, payload['path'])
+        for d, info in payload['routes'].items():
+            self.routing.update(sender, d, info['metric'] + hop_count, info['path'])
+        if payload['key_epoch'] > self.crypto.key_epoch:
+            self.crypto.update_keys(payload['key_epoch'])
+        if payload['ttl'] > 0:
+            payload['hop_count'] += 1
+            payload['ttl'] -= 1
+            payload['path'].append(self.node_id)
+            self._send(payload, MSG_BEACON)
+        self.last_activity = time()
+
+    def handle_key_update(self, payload, sender):
+        if payload['type'] != 'key_update':
+            return
+        new_epoch = payload['new_epoch']
+        if new_epoch <= self.crypto.key_epoch:
+            return
+        confirm_str = payload['confirm_data']
+        confirm_enc = ubinascii.a2b_base64(confirm_str + '==')
+        new_group_key = self.crypto.ratchet_key(self.crypto.group_enc_key, new_epoch)
+        try:
+            confirm_plain = self.crypto.decrypt(confirm_enc, new_group_key)
+            nonce, epoch_packed = confirm_plain[:12], confirm_plain[12:]
+            epoch = struct.unpack('!I', epoch_packed)[0]
+            if epoch == new_epoch:
+                self.crypto.update_keys(new_epoch)
+        except:
+            pass
+
+    def handle_gps_share(self, payload, sender):
+        if 'pos' in payload and 'gps_time' in payload:
+            self.peer_positions[sender] = payload['pos'] + (payload['gps_time'],)
+
+    def handle_gps_alert(self, payload, sender):
+        print("GPS spoofing alert from", sender)
+
+    def _receive(self):
+        len_ = self.lora.available()
+        if len_:
+            payload = self.lora.read_payload()
+            if payload:
+                dec, msg_type, sender, dest = self.framer.deframe(payload, self.crypto)
+                if dec is None:
+                    self.failed_decodes[sender] = self.failed_decodes.get(sender, 0) + 1
+                    if self.failed_decodes[sender] > FAILED_DECODE_THRESHOLD:
+                        self.blacklist.add(sender)
+                    return
+                if sender in self.blacklist:
+                    return
+                self.snr_history.append(self.lora.packet_snr())
+                self.last_activity = time()
+                if dest not in (0, self.node_id):
+                    next_h = self.routing.next_hop(dest)
+                    if next_h:
+                        self._send(dec, msg_type, next_h)
+                if msg_type == MSG_BEACON:
+                    self.handle_beacon(dec, sender)
+                elif msg_type == MSG_KEY_UPDATE:
+                    self.handle_key_update(dec, sender)
+                elif msg_type == MSG_GPS_SHARE:
+                    self.handle_gps_share(dec, sender)
+                elif msg_type == MSG_GPS_ALERT:
+                    self.handle_gps_alert(dec, sender)
+                elif msg_type == MSG_DATA:
+                    if dec.get('type') == 'dummy':
+                        pass
+                    else:
+                        print("Data from", sender, dec)
+
+    def _main_loop(self):
+        while self.running:
+            now_ms = ticks_ms()
+            now = time()
+
+            if now < self.silent_until or EMCON_LEVEL == 2:
+                lightsleep(1000)
+                continue
+
+            if ticks_diff(now_ms, self.last_config_update) > 1000:
+                config = self.get_poly_config(now)
+                if config != self.current_config:
+                    self.apply_poly_config(config)
+                self.last_config_update = now_ms
+
+            if ticks_diff(now_ms, self.last_rssi_check) > JAM_CHECK_INTERVAL:
+                busy = self.lora.channel_busy()
+                self.busy_history.append(1 if busy else 0)
+                ratio = sum(self.busy_history) / len(self.busy_history) if self.busy_history else 0
+                if ratio > JAM_THRESHOLD:
+                    self.silent_until = now + SILENT_PERIOD_AFTER_JAM
+                self.last_rssi_check = now_ms
+
+            if now - self.last_key_rotation > KEY_ROTATION_INTERVAL:
+                self.send_key_update()
+                self.last_key_rotation = now
+
+            if ticks_diff(now_ms, self.last_beacon) > self.discovery_interval * 1000:
+                self.send_beacon()
+                self.last_beacon = now_ms
+                self.last_activity = now
+
+            if EMCON_LEVEL < 1 and now - self.last_dummy > random.randint(300, 600):
+                dummy_payload = {'type': 'dummy', 'data': ubinascii.b2a_base64(get_random_bytes(64)).decode()}
+                self._send(dummy_payload, MSG_DATA)
+                self.last_dummy = now
+
+            if ticks_diff(now_ms, self.last_retrans) > 500:
+                self.retrans_loop()
+                self.last_retrans = now_ms
+
+            if now - self.last_gps_share > 60:
+                self.read_gps()
+                if not self.inhibit_gps:
+                    _, _, pos, gps_time = self.read_gps()
+                    if pos:
+                        payload = {'type': 'gps_share', 'pos': pos, 'gps_time': gps_time}
+                        self._send(payload, MSG_GPS_SHARE)
+                self.last_gps_share = now
+
+            self._receive()
+
+            if now - self.last_activity > IDLE_TIMEOUT and not self.pending:
+                lightsleep(IDLE_SLEEP_MS)
+            else:
+                sleep(0.05)
+
+    def retrans_loop(self):
+        now = time()
+        for link_seq, info in list(self.pending.items()):
+            if now - info['time'] > self.ack_wait:
+                if info['retries'] >= self.max_retries:
+                    del self.pending[link_seq]
+                else:
+                    self._send(info['payload'], info['msg_type'], info['dest'])
+                    info['retries'] += 1
+                    info['time'] = now
+
+    def check_duty(self, airtime):
+        now = time()
+        while self.tx_times and now - self.tx_times[0][0] > DUTY_PERIOD:
+            self.tx_times.popleft()
+        total = sum(tx for _, tx in self.tx_times)
+        return total + airtime <= MAX_DUTY * DUTY_PERIOD
+
+    def wait_channel_idle(self, max_wait=2.0):
+        t0 = time()
+        while time() - t0 < max_wait:
+            if not self.lora.channel_busy():
+                return True
+            sleep(0.01)
+        return False
+
+    def _send(self, payload, msg_type, dest=None):
+        frame = self.framer.frame(payload, msg_type, self.node_id, dest)
+        if not frame:
+            return
+        airtime = calculate_lora_airtime(len(frame), self.lora.sf, self.lora.bw, self.lora.cr, self.current_config['pre_len'])
+        if not self.check_duty(airtime):
+            return
+        if not self.wait_channel_idle():
+            return
+        if self.lora.send(frame):
+            now = time()
+            self.tx_times.append((now, airtime))
+            self.silent_until = now + random.randint(SILENT_AFTER_TX_MIN, SILENT_AFTER_TX_MAX)
+            self.last_activity = now
+            if dest and dest != 0:
+                self.pending[self.link_seq_counter] = {'payload': payload, 'msg_type': msg_type, 'dest': dest, 'retries': 0, 'time': now}
+                self.link_seq_counter += 1
+
+if __name__ == '__main__':
+    node = MeshNode(node_id=42)
+    node.start()
