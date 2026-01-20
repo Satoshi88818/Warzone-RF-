@@ -1,0 +1,112 @@
+# WarzoneRF v9
+
+**Resilient, Secure LoRa Mesh Network Node for MicroPython**
+
+WarzoneRF is a highly robust MicroPython implementation of a decentralized LoRa mesh network designed for operation in contested or unreliable environments. It combines frequency agility, strong cryptography, forward error correction, mesh routing, GPS integration with anti-spoofing, jamming detection, and emissions control (EMCON) features to provide reliable long-range communication with low probability of detection and interception.
+
+## Key Features
+
+- **Polymorphic LoRa Configuration**  
+  Spreading factor, bandwidth, coding rate, preamble length, sync word, IQ inversion, and channel are pseudo-randomly changed every ~10 minutes based on shared group key and time slot. This makes the signal parameters unpredictable and resistant to targeted jamming or direction finding.
+
+- **Strong Cryptography**  
+  - Group-wide ChaCha20-Poly1305 AEAD for confidentiality and integrity  
+  - Periodic forward-secret key ratcheting (default every 4 hours)  
+  - HMAC-SHA256 signatures on every packet  
+  - Replay protection via per-sender counters
+
+- **Forward Error Correction**  
+  Reed-Solomon (223,255) capable of correcting up to 16 symbol errors per block.
+
+- **Mesh Routing**  
+  Simple distance-vector routing via periodic beacons. Nodes flood route information with TTL and loop prevention.
+
+- **GPS Integration & Anti-Spoofing**  
+  - Parses NMEA sentences from UART-connected GPS  
+  - Shares position with network  
+  - Detects spoofing attempts via satellite count, HDOP, position jumps, speed variance, and deviation from peer average  
+  - Inhibits own GPS use and alerts network if anomalies exceed threshold
+
+- **Anti-Jamming & Duty Cycle Management**  
+  - Monitors channel occupancy; enters silent period if jamming detected  
+  - Strict 1% duty cycle enforcement over rolling 1-hour window  
+  - Random silent period after every transmission
+
+- **Emissions Control (EMCON)**  
+  Three levels:  
+  - 0: Normal operation (beacons + dummy traffic)  
+  - 1: No beacons, reduced transmissions  
+  - 2: Radio silence
+
+- **Additional Stealth Features**  
+  - Random padding on packets  
+  - Dummy traffic generation  
+  - Blacklisting of nodes with repeated decode failures
+
+## Hardware Requirements
+
+- ESP32 development board (tested on ESP32-WROOM/WROVER)
+- LoRa transceiver module compatible with SX1276/77/78/79 (e.g., EByte E22, Ra-02, etc.)
+- Optional: Active GPS module with NMEA output (connected to UART2)
+
+### Default Pinout (hard-coded)
+| Function      | Pin |
+|---------------|-----|
+| LoRa CS       | 18  |
+| LoRa Reset    | 14  |
+| LoRa DIO0     | 26  |
+| GPS RX        | 16  |
+| GPS TX        | 17  |
+| LoRa SPI      | VSPI (SPI1) |
+
+You can modify these in the `MeshNode` constructor if needed.
+
+## Setup & Deployment
+
+1. Install MicroPython on your ESP32.
+2. Copy the script to the device as `main.py` (or rename and import).
+3. **Important:** Change the node ID and group key:
+   ```python
+   # Near the bottom
+   node = MeshNode(node_id=YOUR_UNIQUE_ID_HERE)  # Must be unique in the network
+   node.start()
+   ```
+   The group HMAC key is currently hard-coded:
+   ```python
+   GROUP_HMAC_KEY = b'group_hmac_0123456789abcdef0123'
+   ```
+   All nodes must share the same key for the network to function.
+
+4. Adjust `EMCON_LEVEL` (0–2) at the top of the file according to operational needs.
+5. Flash and run.
+
+## Operation
+
+- The node will automatically join the mesh, exchange routes via beacons, and begin sharing GPS position.
+- Received data messages are printed to the console (useful for testing).
+- GPS spoofing alerts and other events are also printed.
+- The node will sleep when idle to conserve power.
+
+## Configuration Constants (top of file)
+
+| Constant                  | Purpose                              | Typical Values |
+|---------------------------|--------------------------------------|----------------|
+| `DISCOVERY_INTERVAL`      | Beacon interval (seconds)            | 86400 (24h)    |
+| `CONFIG_PERIOD`           | Polymorphic config change period      | 600 (10 min)   |
+| `KEY_ROTATION_INTERVAL`   | Key ratchet period                   | 14400 (4h)     |
+| `DUTY_PERIOD` / `MAX_DUTY`| Duty cycle enforcement               | 3600s / 1%     |
+| `EMCON_LEVEL`             | Emissions control mode               | 0–2            |
+| `MIN_SATS_HEALTHY`        | Minimum satellites for healthy fix   | 6              |
+| `GPS_ANOMALY_THRESHOLD`   | Spoofing detection sensitivity       | 5              |
+
+## Security Notes
+
+- The current implementation uses a static pre-shared group key. For higher security, consider implementing a key exchange mechanism.
+- All cryptography is implemented in pure Python using MicroPython's `uhashlib` and `ubinascii`.
+- The polymorphic schedule is synchronized across the network via the shared key and UTC time (from GPS when available).
+
+## License & Disclaimer
+
+This code is provided as-is for educational and experimental use. It contains advanced anti-jamming and anti-detection features that may be regulated in some jurisdictions. The author assumes no responsibility for misuse.
+
+Use responsibly and in compliance with local radio transmission laws. LoRa operation typically requires an amateur radio license or must stay within unlicensed band limits.
